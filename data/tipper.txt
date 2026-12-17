@@ -1,0 +1,27 @@
+; Classic tipping problem. Mamdani, min/max, centroid, 101 samples.
+; Gaussian parameters are the center, then the sigma.
+
+and min
+or max
+imply min
+agg max
+defuzz centroid
+samples 101
+
+input service 0 10
+  term poor gaussian 0 1.5
+  term good gaussian 5 1.5
+  term excellent gaussian 10 1.5
+
+input food 0 10
+  term rancid trap -2 0 1 3
+  term delicious trap 7 9 10 12
+
+output tip 0 30
+  term cheap triangle 0 5 10
+  term average triangle 10 15 20
+  term generous triangle 20 25 30
+
+rule if service is poor or food is rancid then tip is cheap
+rule if service is good then tip is average
+rule if service is excellent or food is delicious then tip is generous

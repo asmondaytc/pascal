@@ -1,0 +1,6 @@
+; tag sprite hp attack hostile talk name
+; sprite is person or crate. hostile is yes or no. talk - means none.
+player person 14 2 no - Wanderer
+mara person 8 0 no mara.hello Mara
+bandit person 6 2 yes - Bandit
+chest crate 4 0 no chest.lock Lockbox

@@ -1,0 +1,5 @@
+# Read by tools/pkgdb and the Lite XL pascalkit plugin.
+# program: the executable a build produces, relative to this directory.
+# build:   the command that produces it, run in this directory.
+program = bin/iso
+build = make

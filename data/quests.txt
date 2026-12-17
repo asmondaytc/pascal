@@ -1,0 +1,14 @@
+; Quest stages. The words the player reads live here.
+; when has N | flag name | dead tag | talk node.id -> stage
+
+@oldkey The old key
+stage start
+  when talk mara.hello -> rumor
+stage rumor
+  journal The bandit south of the road has the old key.
+  when has 3 -> carried
+stage carried
+  journal Mara is waiting for the key.
+  when talk mara.havekey -> done
+stage done
+  journal The south fence is open.

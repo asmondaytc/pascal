@@ -1,0 +1,7 @@
+; id kind power tag name
+; kind is weapon, armor, consumable, quest, or misc
+; power is attack bonus, armor, or hit points restored
+; tag is the flag name (item.knife) and stays put when the name changes
+1 weapon 3 knife Rusty Knife
+2 consumable 5 loaf Loaf of Bread
+3 quest 0 key Old Key

@@ -1,0 +1,401 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  pkgdb — build a Free Pascal program and open it in gdb          (pascalkit)
+# =============================================================================
+#  pkgdb [OPTIONS] PROGRAM|FILE.pas|PROJECT-DIR [PROGRAM ARGUMENTS...]
+#
+#  FILE.pas and PROJECT-DIR are built first. A directory (or any file under
+#  it) that contains a "pascalkit" file is a project: the file's build
+#  command runs, and the file's program line is the executable. With only a
+#  Makefile, make runs and the program is the last "Linking" line. A lone
+#  program is compiled with:  fpc -g -Mobjfpc -Sh
+#
+#  An executable path is not rebuilt (the editor already built it). gdb then
+#  starts with no paging, no debuginfod questions, and Intel syntax.
+#
+#  options (before the program):
+#    -b LOC      breakpoint: FILE:LINE, or LINE when FILE.pas was given;
+#                repeatable. With at least one -b the program runs to it.
+#    -r          start the program at once (run)
+#    -t          TUI: source window above the command line (gdb -tui)
+#    -T          TUI with the register window (layout regs)
+#    -ex CMD     a gdb command, run after start-up (and after run);
+#                repeatable, in order
+#    -x FILE     a gdb command file, same place as -ex
+#    --batch     run the commands and exit (gdb -batch)
+#    --build     build only. On success stdout has:
+#                  pascalkit-directory: DIR
+#                  pascalkit-built: PROGRAM
+#    --out-path  print the program path and exit (no build)
+#    --addr BIN FILE:LINE...
+#                print "0xADDR  FILE:LINE" for each location (for edb)
+#    -h, --help  this text
+#
+#  pascalkit (key = value, # comments), in the project directory:
+#    program = bin/iso     executable, relative to that directory
+#    build   = make        command; default is make
+#
+#  PK_FPC_FLAGS   extra fpc flags for a lone file (the -g -Mobjfpc -Sh stay)
+#  PK_NO_GDBINIT  if set, do not source ~/.gdbinit
+#
+#  Examples:
+#    pkgdb src/iso.pas                  build the project, then gdb
+#    pkgdb -b src/iso.pas:1747 -t .     stop at that line, source window
+#    pkgdb --build .                    build and print the program path
+#    pkgdb --addr bin/iso src/iso.pas:1747
+# =============================================================================
+set -euo pipefail
+
+usage() {
+  sed -n '3,45p' "$0" | sed 's/^# \{1,2\}//'
+}
+
+is_source() {
+  [[ "$1" =~ \.(pas|pp|lpr|dpr|inc)$ ]]
+}
+
+# directory that holds a pascalkit file, walking up from PATH, or empty
+find_pascalkit() {
+  local d="$1"
+  [[ -d "$d" ]] || d="$(dirname "$d")"
+  while :; do
+    if [[ -f "$d/pascalkit" ]]; then printf '%s\n' "$d"; return 0; fi
+    [[ "$d" == "/" ]] && return 1
+    d="$(dirname "$d")"
+  done
+}
+
+# nearest Makefile walking up, or empty
+find_makefile() {
+  local d="$1"
+  [[ -d "$d" ]] || d="$(dirname "$d")"
+  while :; do
+    if [[ -f "$d/Makefile" || -f "$d/makefile" || -f "$d/GNUmakefile" ]]; then
+      printf '%s\n' "$d"; return 0
+    fi
+    [[ "$d" == "/" ]] && return 1
+    d="$(dirname "$d")"
+  done
+}
+
+# cfg FILE KEY -> value (empty if absent). # starts a comment.
+cfg() {
+  local v
+  v="$(sed -nE "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*(.*)\$/\1/p" "$1" | tail -1)"
+  v="${v%%#*}"
+  v="${v%"${v##*[![:space:]]}"}"
+  printf '%s' "$v"
+}
+
+predict_single() {
+  local src="$1" dir name
+  dir="$(dirname "$src")"
+  name="$(sed -nE 's/^[[:space:]]*[Pp][Rr][Oo][Gg][Rr][Aa][Mm][[:space:]]+([A-Za-z_][A-Za-z0-9_]*).*/\1/p; T; q' "$src" || true)"
+  if [[ -z "$name" ]]; then
+    name="$(basename "$src")"
+    name="${name%.*}"
+  fi
+  name="${name,,}"
+  printf '%s\n' "$dir/$name"
+}
+
+# KIND, PROJECT, SRC, BIN are set by locate. BIN may not exist yet.
+KIND="" PROJECT="" SRC="" BIN=""
+
+locate() {
+  local path="$1" proj prog
+  path="$(readlink -f "$path")" || { echo "pkgdb: no such file: $1" >&2; return 2; }
+  if proj="$(find_pascalkit "$path")"; then
+    KIND=project
+    PROJECT="$proj"
+    SRC=""
+    if [[ -f "$path" ]] && is_source "$path"; then SRC="$path"; fi
+    prog="$(cfg "$proj/pascalkit" program)"
+    [[ -n "$prog" ]] || {
+      echo "pkgdb: $proj/pascalkit needs a program line, for example: program = bin/iso" >&2
+      return 2
+    }
+    [[ "$prog" == /* ]] || prog="$proj/$prog"
+    if [[ -e "$prog" ]]; then BIN="$(readlink -f "$prog")"; else BIN="$prog"; fi
+    return 0
+  fi
+  if proj="$(find_makefile "$path")"; then
+    KIND=make
+    PROJECT="$proj"
+    SRC=""
+    if [[ -f "$path" ]] && is_source "$path"; then SRC="$path"; fi
+    BIN=""
+    return 0
+  fi
+  if [[ -f "$path" ]] && is_source "$path"; then
+    if [[ "$path" == *.inc ]]; then
+      echo "pkgdb: $path is an include file. Build the program that uses it." >&2
+      return 2
+    fi
+    if grep -qE '^[[:space:]]*[Uu][Nn][Ii][Tt][[:space:]]+' "$path"; then
+      echo "pkgdb: $path is a unit, not a program. Build the program, or add a pascalkit file." >&2
+      return 2
+    fi
+    KIND=single
+    SRC="$path"
+    PROJECT="$(dirname "$path")"
+    BIN="$(predict_single "$path")"
+    return 0
+  fi
+  if [[ -f "$path" && -x "$path" ]]; then
+    KIND=exe
+    BIN="$path"
+    PROJECT="$(dirname "$path")"
+    return 0
+  fi
+  echo "pkgdb: $1 is not a Pascal file, a project directory, or an executable program" >&2
+  return 2
+}
+
+build_project() {
+  local proj="$1" cmd prog out rc
+  cmd="$(cfg "$proj/pascalkit" build)"
+  [[ -n "$cmd" ]] || cmd="make"
+  prog="$BIN"
+  set +e
+  out="$(cd "$proj" && bash -c "$cmd" 2>&1)"
+  rc=$?
+  set -e
+  [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+  [[ "$rc" -eq 0 ]] || return 1
+  if [[ ! -x "$prog" ]]; then
+    echo "pkgdb: the build finished but $prog is not an executable program" >&2
+    return 1
+  fi
+  BIN="$(readlink -f "$prog")"
+  PROJECT="$proj"
+}
+
+build_makefile() {
+  local proj="$1" out rc line link=""
+  set +e
+  out="$(cd "$proj" && make 2>&1)"
+  rc=$?
+  set -e
+  [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+  [[ "$rc" -eq 0 ]] || return 1
+  while IFS= read -r line; do
+    if [[ "$line" == Linking\ * ]]; then link="${line#Linking }"; fi
+  done <<< "$out"
+  if [[ -z "$link" ]]; then
+    echo "pkgdb: make did not print a Linking line, so the program path is unknown." >&2
+    echo "pkgdb: add a pascalkit file with: program = bin/yourprog" >&2
+    return 1
+  fi
+  [[ "$link" == /* ]] || link="$proj/$link"
+  [[ -x "$link" ]] || { echo "pkgdb: $link is not an executable program" >&2; return 1; }
+  BIN="$(readlink -f "$link")"
+  PROJECT="$proj"
+}
+
+build_single() {
+  local src="$1" dir out rc line link=""
+  local -a cmd
+  dir="$(dirname "$src")"
+  cmd=(fpc -g -Mobjfpc -Sh)
+  if [[ -n "${PK_FPC_FLAGS:-}" ]]; then
+    # shellcheck disable=SC2206
+    cmd+=(${PK_FPC_FLAGS})
+  fi
+  cmd+=(-FE"$dir" -FU"$dir" "$src")
+  set +e
+  out="$("${cmd[@]}" 2>&1)"
+  rc=$?
+  set -e
+  [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+  [[ "$rc" -eq 0 ]] || return 1
+  while IFS= read -r line; do
+    if [[ "$line" == Linking\ * ]]; then link="${line#Linking }"; fi
+  done <<< "$out"
+  if [[ -z "$link" ]]; then
+    echo "pkgdb: compiled $src but it produced no program" >&2
+    return 1
+  fi
+  [[ "$link" == /* ]] || link="$dir/$link"
+  [[ -x "$link" ]] || { echo "pkgdb: $link is not an executable program" >&2; return 1; }
+  BIN="$(readlink -f "$link")"
+  PROJECT="$dir"
+}
+
+do_build() {
+  case "$KIND" in
+    project) build_project "$PROJECT" ;;
+    make)    build_makefile "$PROJECT" ;;
+    single)  build_single "$SRC" ;;
+    exe)
+      [[ -x "$BIN" ]] || { echo "pkgdb: $BIN is not an executable program" >&2; return 1; }
+      ;;
+    *) echo "pkgdb: nothing to build" >&2; return 2 ;;
+  esac
+}
+
+addr_one() {
+  local bin="$1" loc="$2" out addr="" line qbin qloc n
+  [[ -f "$bin" ]] || { echo "pkgdb: --addr: $bin is not a program" >&2; return 1; }
+  qbin="${bin//\\/\\\\}"; qbin="${qbin//\"/\\\"}"
+  qloc="${loc//\\/\\\\}"; qloc="${qloc//\"/\\\"}"
+  set +e
+  out="$(gdb -batch -nx -ex "file \"$qbin\"" -ex "info line \"$qloc\"" 2>&1)"
+  set -e
+  while IFS= read -r line; do
+    if [[ "$line" =~ starts\ at\ address\ (0x[0-9a-fA-F]+) ]]; then
+      addr="${BASH_REMATCH[1]}"
+      break
+    fi
+  done <<< "$out"
+  if [[ -z "$addr" ]]; then
+    echo "pkgdb: no code address for $loc" >&2
+    n=0
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      echo "$line" >&2
+      n=$((n + 1))
+      [[ "$n" -ge 3 ]] && break
+    done <<< "$out"
+    return 1
+  fi
+  printf '%s  %s\n' "$addr" "$loc"
+}
+
+# ---- arguments --------------------------------------------------------------
+mode=debug
+bps=()
+after=()
+run=0
+tui=0
+batch=0
+addr_bin=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --build)    mode=build; shift ;;
+    --out-path) mode=out; shift ;;
+    --addr)
+      mode=addr; shift
+      [[ $# -ge 1 ]] || { echo "pkgdb: --addr needs a program" >&2; exit 2; }
+      addr_bin="$1"; shift
+      break ;;
+    -b)
+      [[ $# -ge 2 ]] || { echo "pkgdb: -b needs a location" >&2; exit 2; }
+      bps+=("$2"); shift 2 ;;
+    -r)      run=1; shift ;;
+    -t)      tui=1; shift ;;
+    -T)      tui=2; shift ;;
+    -ex)
+      [[ $# -ge 2 ]] || { echo "pkgdb: -ex needs a command" >&2; exit 2; }
+      after+=(-ex "$2"); shift 2 ;;
+    -x)
+      [[ $# -ge 2 ]] || { echo "pkgdb: -x needs a file" >&2; exit 2; }
+      after+=(-x "$2"); shift 2 ;;
+    --batch) batch=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) echo "pkgdb: unknown option $1 (pkgdb -h)" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+
+if [[ "$mode" == addr ]]; then
+  [[ $# -ge 1 ]] || { echo "pkgdb: --addr needs at least one FILE:LINE" >&2; exit 2; }
+  command -v gdb >/dev/null || { echo "pkgdb: gdb is not installed" >&2; exit 2; }
+  addr_bin="$(readlink -f "$addr_bin")" || { echo "pkgdb: --addr: no such program" >&2; exit 2; }
+  rc=0
+  for loc in "$@"; do
+    addr_one "$addr_bin" "$loc" || rc=1
+  done
+  exit "$rc"
+fi
+
+if [[ $# -lt 1 ]]; then
+  echo "usage: pkgdb [-b LOC]... [-r] [-t|-T] [-ex CMD]... [--batch|--build|--out-path] PROGRAM|FILE.pas|DIR [ARGS...]" >&2
+  exit 2
+fi
+target="$1"
+shift
+if [[ "$mode" != debug && $# -gt 0 ]]; then
+  echo "pkgdb: unexpected argument: $1" >&2
+  exit 2
+fi
+
+locate "$target"
+# An executable is debugged as it stands. Source files and directories build
+# first. --build on an executable still builds its project, when it has one.
+abs_target="$(readlink -f "$target")"
+if [[ "$mode" == debug && -f "$abs_target" && -x "$abs_target" ]] && ! is_source "$abs_target"; then
+  KIND=exe
+  BIN="$abs_target"
+fi
+
+if [[ "$mode" == out ]]; then
+  if [[ "$KIND" == make ]]; then
+    echo "pkgdb: a Makefile project needs a pascalkit file so the program path is known before the build." >&2
+    echo "pkgdb: add: program = bin/yourprog" >&2
+    exit 2
+  fi
+  printf '%s\n' "$BIN"
+  exit 0
+fi
+
+# compiler paths in the log are relative to this directory
+echo "pascalkit-directory: $PROJECT" >&2
+
+if [[ "$mode" == debug && "$KIND" == exe ]]; then
+  [[ -x "$BIN" ]] || { echo "pkgdb: $BIN is not an executable program" >&2; exit 1; }
+else
+  do_build
+fi
+
+if [[ "$mode" == build ]]; then
+  printf 'pascalkit-directory: %s\n' "$PROJECT"
+  printf 'pascalkit-built: %s\n' "$BIN"
+  exit 0
+fi
+
+command -v gdb >/dev/null || { echo "pkgdb: gdb is not installed" >&2; exit 2; }
+[[ -x "$BIN" ]] || { echo "pkgdb: $BIN is not an executable program" >&2; exit 1; }
+
+if command -v file >/dev/null && ! file -b "$BIN" | grep -q 'debug_info'; then
+  echo "pkgdb: $BIN has no debug info. Add -g to the compiler flags and rebuild." >&2
+fi
+
+gdb_args=(-q -nx
+  -iex "set debuginfod enabled off"
+  -iex "set pagination off"
+  -iex "set confirm off"
+  -iex "set print pretty on"
+  -iex "set print elements 64"
+  -iex "set disassembly-flavor intel")
+if [[ -f "${HOME:-}/.gdbinit" && -z "${PK_NO_GDBINIT:-}" ]]; then
+  gdb_args+=(-iex "source $HOME/.gdbinit")
+fi
+if [[ "$batch" == 1 ]]; then
+  gdb_args=(-batch "${gdb_args[@]}")
+fi
+if [[ "$tui" != 0 ]]; then
+  gdb_args+=(-tui)
+  if [[ "$tui" == 2 ]]; then gdb_args+=(-ex "layout regs"); else gdb_args+=(-ex "layout src"); fi
+fi
+if [[ ${#bps[@]} -gt 0 ]]; then
+  for b in "${bps[@]}"; do
+    if [[ "$b" =~ ^[0-9]+$ ]]; then
+      [[ -n "$SRC" ]] || { echo "pkgdb: breakpoint $b needs a file (use FILE:LINE)" >&2; exit 2; }
+      b="$SRC:$b"
+    fi
+    esc="${b//\\/\\\\}"
+    esc="${esc//\"/\\\"}"
+    gdb_args+=(-ex "break \"$esc\"")
+  done
+  run=1
+fi
+if [[ "$run" == 1 ]]; then gdb_args+=(-ex run); fi
+
+cd "$PROJECT"
+if [[ ${#after[@]} -gt 0 ]]; then
+  exec gdb "${gdb_args[@]}" "${after[@]}" --args "$BIN" "$@"
+fi
+exec gdb "${gdb_args[@]}" --args "$BIN" "$@"

@@ -1,0 +1,11 @@
+bin/
+lib/
+recipes/
+*.epub
+*.pdf
+*.o
+*.ppu
+*.compiled
+*.rsj
+save.txt
+save.txt.tmp

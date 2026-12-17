@@ -1,0 +1,22 @@
+; @node.id Speaker
+; body text
+; > choice | next-node | has item-id
+
+@mara.hello Mara
+The ruin to the south is held by a bandit.
+He carried off the old key.
+> Where is the ruin? | mara.where
+> I have the key. | mara.havekey | has 3
+> Farewell. | end
+
+@mara.where Mara
+South of the road, the square hut. Mind the water.
+> I'll go. | end
+
+@mara.havekey Mara
+You got it back. Keep it. The south fence will open.
+> Thanks. | end
+
+@chest.lock Lockbox
+A plain lock. It wants a practiced hand, or the old key.
+> Leave it. | end
